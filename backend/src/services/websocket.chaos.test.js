@@ -1,7 +1,7 @@
 /**
  * src/services/websocket.chaos.test.js
  *
- * Issue #888 — Chaos/reconnection resilience tests for the WebSocket server.
+ * Issue #888 / #1088 — Chaos/reconnection resilience tests for the WebSocket server.
  *
  * Covers:
  *   1. Random connection kills x10  →  verify client reconnects every time
@@ -17,10 +17,8 @@
 const { WebSocket: WsClient } = require("ws");
 const jwt = require("jsonwebtoken");
 
-const TEST_USER_A =
-  "GAXJ4S6F7W2K3H5N8D9P0Q2R4T6V8W1Z3X5C7V9B2N4M6P8R0T2V4X6Z8";
-const TEST_USER_B =
-  "GBYJ4S6F7W2K3H5N8D9P0Q2R4T6V8W1Z3X5C7V9B2N4M6P8R0T2V4X6Z9";
+const TEST_USER_A = "GAXJ4S6F7W2K3H5N8D9P0Q2R4T6V8W1Z3X5C7V9B2N4M6P8R0T2V4X6Z8";
+const TEST_USER_B = "GBYJ4S6F7W2K3H5N8D9P0Q2R4T6V8W1Z3X5C7V9B2N4M6P8R0T2V4X6Z9";
 const PER_RECONNECT_TIMEOUT = 3_000; // each reconnect must finish faster than this
 
 // ── Prevent process.exit from killing the test runner ─────────────────────
@@ -52,11 +50,10 @@ jest.mock("../db/pool", () => {
         return { rows: [row] };
       }
       if (/^SELECT \* FROM notifications WHERE user_address/i.test(text)) {
-        let rows = notifications.filter(
-          (n) => n.user_address === params[0],
-        );
+        let rows = notifications.filter((n) => n.user_address === params[0]);
         rows.sort(
-          (a, b) => new Date(b.created_at) - new Date(a.created_at) || b.id - a.id,
+          (a, b) =>
+            new Date(b.created_at) - new Date(a.created_at) || b.id - a.id,
         );
         const limit = params[params.length - 1] || 20;
         return { rows: rows.slice(0, limit) };
@@ -124,9 +121,9 @@ jest.mock("../services/indexerService", () =>
   jest.fn().mockImplementation(() => ({ start: jest.fn() })),
 );
 
-jest.mock("../services/priceAlertService", () =>
-  jest.fn().mockImplementation(() => ({ start: jest.fn() })),
-);
+jest.mock("../services/priceAlertService", () => ({
+  PriceAlertService: jest.fn().mockImplementation(() => ({ start: jest.fn() })),
+}));
 
 jest.mock("../db/migrate", () => ({
   migrate: jest.fn().mockResolvedValue(undefined),
@@ -140,19 +137,32 @@ function userToken(userAddress) {
   return jwt.sign({ publicKey: userAddress }, process.env.JWT_SECRET);
 }
 
+let port;
+const openClients = new Set();
+
 /**
  * Create a new WS client, wire up message capture, and attach helpers.
  */
-function wsConnect(userAddress, { port, path = "/ws/realtime" } = {}) {
+function wsConnect(userAddress, { port: portArg, path = "/ws/realtime" } = {}) {
+  const targetPort = portArg || port;
   const sep = path.includes("?") ? "&" : "?";
   const token = userAddress ? `${sep}token=${userToken(userAddress)}` : "";
-  const ws = new WsClient(`ws://localhost:${port}${path}${token}`);
+  const ws = new WsClient(`ws://localhost:${targetPort}${path}${token}`);
+  openClients.add(ws);
+  ws.on("close", () => openClients.delete(ws));
+  ws.on("error", () => {
+    // ignore intentional connection kills
+  });
   const messages = [];
   const messageCallbacks = [];
   ws.on("message", (data) => {
-    const parsed = JSON.parse(data.toString());
-    messages.push(parsed);
-    messageCallbacks.forEach((cb) => cb(parsed));
+    try {
+      const parsed = JSON.parse(data.toString());
+      messages.push(parsed);
+      messageCallbacks.forEach((cb) => cb(parsed));
+    } catch (_err) {
+      // non-JSON message
+    }
   });
   ws._messages = messages;
   ws._waitForMessage = (filter, timeoutMs = 500) => {
@@ -164,9 +174,12 @@ function wsConnect(userAddress, { port, path = "/ws/realtime" } = {}) {
         if (idx !== -1) messageCallbacks.splice(idx, 1);
         reject(new Error("Timed out waiting for WebSocket message"));
       }, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
       const onMsg = (msg) => {
         if (filter(msg)) {
           clearTimeout(timer);
+          const idx = messageCallbacks.indexOf(onMsg);
+          if (idx !== -1) messageCallbacks.splice(idx, 1);
           resolve(msg);
         }
       };
@@ -204,28 +217,81 @@ function seededShuffle(arr, seed) {
 // ── Test Suite ────────────────────────────────────────────────────────────
 
 describe("WebSocket chaos & reconnection resilience (#888)", () => {
-  let port;
   let server;
 
   beforeAll(async () => {
     server = app._ws.server;
-    // bootstrap() already called server.listen() — just wait for readiness
-    await new Promise((resolve) => {
-      if (server.listening) return resolve();
-      server.once("listening", resolve);
-    });
+    // bootstrap() is skipped in NODE_ENV=test — bind an ephemeral port ourselves.
+    if (!server.listening) {
+      await new Promise((resolve) => server.listen(0, resolve));
+    }
     port = server.address().port;
   }, 10_000);
 
   afterAll(() => {
-    server.close();
+    for (const ws of openClients) {
+      try {
+        ws.terminate();
+      } catch (_err) {
+        // ignore
+      }
+    }
+    openClients.clear();
+    for (const ws of app._ws.realtimeClients) {
+      try {
+        ws.terminate();
+      } catch (_err) {
+        // ignore
+      }
+    }
+    for (const set of app._ws.userClients.values()) {
+      for (const ws of set) {
+        try {
+          ws.terminate();
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+    for (const set of app._ws.scopeSessionClients.values()) {
+      for (const ws of set) {
+        try {
+          ws.terminate();
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+    if (server) {
+      if (typeof server.closeAllConnections === "function") {
+        try {
+          server.closeAllConnections();
+        } catch (_err) {
+          // ignore
+        }
+      }
+      try {
+        server.close();
+      } catch (_err) {
+        // ignore
+      }
+    }
   });
 
   afterEach(() => {
     jest.clearAllMocks();
+    for (const ws of openClients) {
+      try {
+        ws.terminate();
+      } catch (_err) {
+        // ignore
+      }
+    }
+    openClients.clear();
     app._ws.userClients.clear();
     app._ws.realtimeClients.clear();
     app._ws.scopeSessionClients.clear();
+    if (app._ws.userLastSeen) app._ws.userLastSeen.clear();
   });
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -300,7 +366,7 @@ describe("WebSocket chaos & reconnection resilience (#888)", () => {
       await ws1._waitForMessage((m) => m.event === "connected", 1_000);
 
       // Send several messages via the server's own broadcast
-      const broadcast = app.locals.broadcastRealtime;
+      const broadcast = app.locals.broadcastRealtime || app._ws.broadcastRealtime;
       const sentPayloads = [];
       for (let i = 0; i < 5; i++) {
         const payload = { id: i, text: `pre-kill-${i}`, ts: Date.now() };
@@ -351,7 +417,7 @@ describe("WebSocket chaos & reconnection resilience (#888)", () => {
     });
 
     test("no duplicate messages received after reconnection", async () => {
-      const broadcast = app.locals.broadcastRealtime;
+      const broadcast = app.locals.broadcastRealtime || app._ws.broadcastRealtime;
 
       // First connect
       const ws1 = wsConnect(TEST_USER_A, { port });
@@ -381,9 +447,7 @@ describe("WebSocket chaos & reconnection resilience (#888)", () => {
       );
 
       // Count total dedup messages on ws2 — should be exactly 1 (id=43)
-      const dedupMsgs = ws2._messages.filter(
-        (m) => m.event === "test:dedup",
-      );
+      const dedupMsgs = ws2._messages.filter((m) => m.event === "test:dedup");
       expect(dedupMsgs).toHaveLength(1);
 
       ws2.close();
@@ -528,6 +592,7 @@ describe("WebSocket chaos & reconnection resilience (#888)", () => {
         timings.push(elapsed);
 
         ws2.close();
+        await new Promise((r) => setTimeout(r, 15));
       }
 
       // Build a useful failure message
@@ -563,4 +628,57 @@ describe("WebSocket chaos & reconnection resilience (#888)", () => {
       ws2.close();
     });
   });
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Requirement 5 — server restart and room re-subscription
+  // ─────────────────────────────────────────────────────────────────────────
+  test("reconnects after a server restart and re-subscribes to its scope room", async () => {
+    const sessionId = "restart-room-1489";
+    let client;
+    let stopped = false;
+    let reconnectTimer;
+    const messages = [];
+
+    const connect = () => {
+      client = new WsClient(
+        `ws://localhost:${port}/ws/scope/${sessionId}?participantId=restart-client`,
+      );
+      client.on("message", (data) => messages.push(JSON.parse(data.toString())));
+      client.on("error", () => {});
+      client.on("close", () => {
+        if (!stopped) reconnectTimer = setTimeout(connect, 100);
+      });
+    };
+
+    connect();
+    await new Promise((resolve) => client.once("open", resolve));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(messages.filter((message) => message.event === "scope:init")).toHaveLength(1);
+
+    await new Promise((resolve, reject) => {
+      server.close((error) => {
+        if (error) return reject(error);
+        server.listen(port, resolve);
+      });
+      client.terminate();
+    });
+
+    const deadline = Date.now() + 5_000;
+    while (messages.filter((message) => message.event === "scope:init").length < 2) {
+      if (Date.now() >= deadline) throw new Error("client did not reconnect within 5 seconds");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const initMessages = messages.filter((message) => message.event === "scope:init");
+    expect(initMessages).toHaveLength(2);
+    expect(initMessages[1].payload.sessionId).toBe(sessionId);
+
+    client.send(JSON.stringify({ type: "scope:update", content: "after-restart", cursors: {} }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(messages.filter((message) => message.event === "scope:update")).toHaveLength(1);
+
+    stopped = true;
+    clearTimeout(reconnectTimer);
+    client.close();
+  }, 10_000);
 });

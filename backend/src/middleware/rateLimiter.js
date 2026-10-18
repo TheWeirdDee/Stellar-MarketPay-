@@ -40,29 +40,20 @@ function scaleMaxRequests(maxRequests) {
 }
 
 /**
- * Factory function to create reusable rate limiters with optional
- * endpoint-specific logging.
- *
- * @param {number} maxRequests - Maximum requests per window (unscaled).
- * @param {number} windowMinutes - Window duration in minutes.
- * @param {object} [options] - Optional configuration.
- * @param {string} [options.name] - Endpoint name for log context.
- * @param {import("pino").BaseLogger} [options.logger] - Logger instance (defaults to built-in rate-limit logger).
- * @returns {Function} Express middleware.
+ * Factory function to create reusable rate limiters
  */
 const createRateLimiter = (maxRequests, windowMinutes, options = {}) => {
-  const { name = "global", logger = rateLimitLogger } = options;
   return rateLimit({
     windowMs: windowMinutes * 60 * 1000,
     max: scaleMaxRequests(maxRequests),
     standardHeaders: true,
     legacyHeaders: true,
-    keyGenerator: (req) => getClientIp(req),
+    keyGenerator: (req) => req.ip,
     handler: (req, res) => {
       const retryAfter = Math.ceil(windowMinutes * 60);
       res.set("Retry-After", String(retryAfter));
-      logger.warn({
-        endpoint: name,
+      rateLimitLogger.warn({
+        endpoint: options.name || req.originalUrl,
         ip: getClientIp(req),
         method: req.method,
         path: req.path,
@@ -70,10 +61,13 @@ const createRateLimiter = (maxRequests, windowMinutes, options = {}) => {
         retryAfter,
         requestId: req.requestId,
       }, "Rate limit exceeded");
+      res.setHeader("Cache-Control", "no-store");
       return res.status(429).json({
         error: "Too many requests — please wait before trying again",
+        message: "Too many requests — please wait before trying again",
       });
     },
+    ...options,
   });
 };
 
@@ -114,6 +108,7 @@ async function createDisputeRateLimiter(req, res, next) {
 
     if (openCount >= MAX_OPEN_DISPUTES) {
       res.set("Retry-After", "3600");
+      res.setHeader("Cache-Control", "no-store");
       return res.status(429).json({
         error: `You already have ${openCount} open ${openCount === 1 ? "dispute" : "disputes"}. Maximum is ${MAX_OPEN_DISPUTES}. Resolve existing disputes before opening new ones.`,
         code: "RATE_LIMITED",
@@ -122,6 +117,7 @@ async function createDisputeRateLimiter(req, res, next) {
 
     if (recentCount >= MAX_DISPUTES_30_DAYS) {
       res.set("Retry-After", "86400");
+      res.setHeader("Cache-Control", "no-store");
       return res.status(429).json({
         error: `You have opened ${recentCount} ${recentCount === 1 ? "dispute" : "disputes"} in the last 30 days. Maximum is ${MAX_DISPUTES_30_DAYS}. Please wait before opening more.`,
         code: "RATE_LIMITED",
@@ -135,4 +131,44 @@ async function createDisputeRateLimiter(req, res, next) {
   }
 }
 
-module.exports = { createRateLimiter, createDisputeRateLimiter, getRateLimitScale, scaleMaxRequests, rateLimitLogger };
+
+const crypto = require("crypto");
+
+function hashRateLimitIdentifier(prefix, value) {
+  if (!value) return `${prefix}:anonymous`;
+  const hash = crypto.createHash("sha256").update(String(value)).digest("hex").slice(0, 16);
+  return `${prefix}:${hash}`;
+}
+
+function createSensitiveRateLimiters({
+  namespace = "sensitive",
+  windowMinutes = 60,
+  maxRequestsPerIp = 10,
+  maxRequestsPerPrincipal = 10,
+  principalKeyGenerator = (req) => req.body?.publicKey || req.params?.publicKey,
+} = {}) {
+  const ipLimiter = createRateLimiter(maxRequestsPerIp, windowMinutes, {
+    keyGenerator: (req) => `${namespace}:ip:${getClientIp(req)}`,
+    requestPropertyName: `rateLimit_${namespace}_ip`,
+  });
+
+  const principalLimiter = createRateLimiter(maxRequestsPerPrincipal, windowMinutes, {
+    keyGenerator: (req) => {
+      const principal = principalKeyGenerator(req);
+      return hashRateLimitIdentifier(`${namespace}:principal`, principal || getClientIp(req));
+    },
+    requestPropertyName: `rateLimit_${namespace}_principal`,
+  });
+
+  return [ipLimiter, principalLimiter];
+}
+
+module.exports = {
+  createRateLimiter,
+  createDisputeRateLimiter,
+  createSensitiveRateLimiters,
+  hashRateLimitIdentifier,
+  getRateLimitScale,
+  scaleMaxRequests,
+  rateLimitLogger,
+};

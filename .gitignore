@@ -60,3 +60,17 @@ k6/results/*
 k6/previous-results/*
 !k6/previous-results/.gitkeep
 !k6/previous-results/README.md
+# Generated artifacts
+migrations_list.txt
+
+# Build artifacts
+frontend/.next/
+frontend/tsconfig.tsbuildinfo
+
+# Stryker output
+.stryker-tmp/
+reports/
+
+# Issue workflow context
+.issue_context.md
+.pr_feedback.md
