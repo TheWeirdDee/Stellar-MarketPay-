@@ -48,3 +48,15 @@ frontend/playwright-report/
 # Python
 __pycache__/
 *.pyc
+
+# k6 load testing
+k6/test-fixtures.json
+k6/logs/*
+!k6/logs/.gitkeep
+!k6/logs/README.md
+k6/results/*
+!k6/results/.gitkeep
+!k6/results/README.md
+k6/previous-results/*
+!k6/previous-results/.gitkeep
+!k6/previous-results/README.md
